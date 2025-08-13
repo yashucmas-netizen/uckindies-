@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""
+Simple Inventory Management Desktop App for UC Kindies materials
+Single-file Python Tkinter + SQLite app.
+
+Run:
+    python inventory_app.py
+Requires:
+    Python 3.8+ (no external packages)
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import sqlite3
+from datetime import datetime
+import csv
+import os
+
+DB_FILE = "inventory.db"
+
+# ---------- Database layer ----------
+def get_conn():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS items (
+        id INTEGER PRIMARY KEY,
+        sku TEXT UNIQUE,
+        name TEXT NOT NULL,
+        category TEXT,
+        unit TEXT,
+        reorder_level INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS movements (
+        id INTEGER PRIMARY KEY,
+        item_id INTEGER NOT NULL,
+        type TEXT CHECK(type IN ('IN','OUT')) NOT NULL,
+        qty INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        reference TEXT,
+        notes TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(item_id) REFERENCES items(id)
+    )
+    """)
+    conn.commit()
+    conn.close()
+
+def add_item_db(sku, name, category, unit, reorder_level):
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO items (sku,name,category,unit,reorder_level) VALUES (?,?,?,?,?)",
+                    (sku, name, category, unit, reorder_level))
+        conn.commit()
+        return cur.lastrowid
+    except sqlite3.IntegrityError as e:
+        raise
+    finally:
+        conn.close()
+
+def update_item_db(item_id, sku, name, category, unit, reorder_level):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""UPDATE items SET sku=?, name=?, category=?, unit=?, reorder_level=? WHERE id=?""",
+                (sku, name, category, unit, reorder_level, item_id))
+    conn.commit()
+    conn.close()
+
+def delete_item_db(item_id):
+    conn = get_conn()
+    cur = conn.cursor()
+    # optionally check movements exist before delete - this version deletes item and cascades movements remain (FK not cascade).
+    cur.execute("DELETE FROM movements WHERE item_id=?", (item_id,))
+    cur.execute("DELETE FROM items WHERE id=?", (item_id,))
+    conn.commit()
+    conn.close()
+
+def list_items_db(filter_text=None):
+    conn = get_conn()
+    cur = conn.cursor()
+    if filter_text:
+        q = f"%{filter_text}%"
+        cur.execute("SELECT * FROM items WHERE sku LIKE ? OR name LIKE ? OR category LIKE ? ORDER BY name", (q,q,q))
+    else:
+        cur.execute("SELECT * FROM items ORDER BY name")
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def add_movement_db(item_id, mtype, qty, date, reference, notes):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO movements (item_id,type,qty,date,reference,notes) VALUES (?,?,?,?,?,?)",
+                (item_id, mtype, qty, date, reference, notes))
+    conn.commit()
+    conn.close()
+
+def get_movements_db(item_id=None, limit=500):
+    conn = get_conn()
+    cur = conn.cursor()
+    if item_id:
+        cur.execute("SELECT m.*, i.sku, i.name FROM movements m JOIN items i ON i.id=m.item_id WHERE item_id=? ORDER BY date DESC, m.id DESC LIMIT ?",
+                    (item_id, limit))
+    else:
+        cur.execute("SELECT m.*, i.sku, i.name FROM movements m JOIN items i ON i.id=m.item_id ORDER BY date DESC, m.id DESC LIMIT ?",
+                    (limit,))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def compute_stock_db(item_id=None):
+    conn = get_conn()
+    cur = conn.cursor()
+    if item_id:
+        cur.execute("""
+            SELECT
+                i.id, i.sku, i.name, i.category, i.unit, i.reorder_level,
+                IFNULL(SUM(CASE WHEN m.type='IN' THEN m.qty WHEN m.type='OUT' THEN -m.qty END), 0) as stock
+            FROM items i
+            LEFT JOIN movements m ON m.item_id = i.id
+            WHERE i.id = ?
+            GROUP BY i.id
+        """, (item_id,))
+        r = cur.fetchone()
+        conn.close()
+        return r
+    else:
+        cur.execute("""
+            SELECT
+                i.id, i.sku, i.name, i.category, i.unit, i.reorder_level,
+                IFNULL(SUM(CASE WHEN m.type='IN' THEN m.qty WHEN m.type='OUT' THEN -m.qty END), 0) as stock
+            FROM items i
+            LEFT JOIN movements m ON m.item_id = i.id
+            GROUP BY i.id
+            ORDER BY i.name
+        """)
+        rows = cur.fetchall()
+        conn.close()
+        return rows
+
+# ---------- GUI layer ----------
+class InventoryApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("UC Kindies Inventory")
+        self.geometry("1000x600")
+        self.style = ttk.Style(self)
+        self.create_widgets()
+        self.refresh_items()
+
+    def create_widgets(self):
+        # Top controls
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=6)
+
+        ttk.Label(top, text="Search:").pack(side="left")
+        self.search_var = tk.StringVar()
+        search_entry = ttk.Entry(top, textvariable=self.search_var)
+        search_entry.pack(side="left", padx=6)
+        search_entry.bind("<Return>", lambda e: self.refresh_items())
+
+        ttk.Button(top, text="Search", command=self.refresh_items).pack(side="left", padx=4)
+        ttk.Button(top, text="Show All", command=lambda: [self.search_var.set(""), self.refresh_items()]).pack(side="left")
+
+        ttk.Button(top, text="Export CSV snapshot", command=self.export_snapshot).pack(side="right")
+        ttk.Button(top, text="Export Movements CSV", command=self.export_movements).pack(side="right", padx=6)
+
+        # Main panes
+        main = ttk.Panedwindow(self, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=8, pady=6)
+
+        # Left: items list
+        left = ttk.Frame(main, width=420)
+        main.add(left, weight=1)
+
+        self.tree = ttk.Treeview(left, columns=("sku","name","cat","unit","stock","reorder"), show="headings", selectmode="browse")
+        for col, w in [("sku",90),("name",180),("cat",80),("unit",60),("stock",70),("reorder",70)]:
+            self.tree.heading(col, text=col.title())
+            self.tree.column(col, width=w, anchor="w")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.on_item_select)
+
+        btns = ttk.Frame(left)
+        btns.pack(fill="x", pady=6)
+        ttk.Button(btns, text="Add Item", command=self.open_add_item).pack(side="left")
+        ttk.Button(btns, text="Edit Item", command=self.open_edit_item).pack(side="left", padx=4)
+        ttk.Button(btns, text="Delete Item", command=self.delete_item).pack(side="left")
+        ttk.Button(btns, text="Item Movements", command=self.open_movements_window).pack(side="right")
+
+        # Right: detail + movement
+        right = ttk.Frame(main)
+        main.add(right, weight=0)
+
+        # Selected item label
+        self.selected_item_var = tk.StringVar(value="Select an item")
+        ttk.Label(right, textvariable=self.selected_item_var, font=("TkDefaultFont", 11, "bold")).pack(anchor="w", pady=4)
+
+        # Movement form
+        frm = ttk.Labelframe(right, text="Record Movement")
+        frm.pack(fill="x", padx=6, pady=6)
+
+        self.mtype_var = tk.StringVar(value="IN")
+        ttk.Radiobutton(frm, text="Incoming", value="IN", variable=self.mtype_var).grid(row=0,column=0, sticky="w", padx=4, pady=2)
+        ttk.Radiobutton(frm, text="Dispatch", value="OUT", variable=self.mtype_var).grid(row=0,column=1, sticky="w", padx=4, pady=2)
+
+        ttk.Label(frm, text="Qty").grid(row=1,column=0, sticky="w", padx=4)
+        self.qty_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.qty_var, width=12).grid(row=1,column=1, sticky="w", padx=4)
+
+        ttk.Label(frm, text="Date (YYYY-MM-DD)").grid(row=2,column=0, sticky="w", padx=4)
+        self.date_var = tk.StringVar(value=datetime.today().strftime("%Y-%m-%d"))
+        ttk.Entry(frm, textvariable=self.date_var, width=14).grid(row=2,column=1, sticky="w", padx=4)
+
+        ttk.Label(frm, text="Reference").grid(row=3,column=0, sticky="w", padx=4)
+        self.ref_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.ref_var, width=22).grid(row=3,column=1, sticky="w", padx=4)
+
+        ttk.Label(frm, text="Notes").grid(row=4,column=0, sticky="nw", padx=4)
+        self.notes_txt = tk.Text(frm, width=30, height=4)
+        self.notes_txt.grid(row=4,column=1, padx=4, pady=4)
+
+        ttk.Button(frm, text="Save Movement", command=self.save_movement).grid(row=5,column=0, columnspan=2, pady=6)
+
+        # Movement list
+        mov_frame = ttk.Labelframe(right, text="Recent Movements")
+        mov_frame.pack(fill="both", expand=True, padx=6, pady=6)
+        self.mov_tree = ttk.Treeview(mov_frame, columns=("date","type","qty","ref","notes"), show="headings")
+        for col,w in [("date",90),("type",60),("qty",60),("ref",120),("notes",160)]:
+            self.mov_tree.heading(col, text=col.title())
+            self.mov_tree.column(col, width=w, anchor="w")
+        self.mov_tree.pack(fill="both", expand=True)
+
+    def refresh_items(self):
+        for r in self.tree.get_children():
+            self.tree.delete(r)
+        q = self.search_var.get().strip()
+        rows = compute_stock_db() if not q else list_items_db(filter_text=q)
+        # If list_items_db returned item rows without stock, compute stock per item
+        if q:
+            # map id->stock
+            stock_map = {}
+            for itemrow in compute_stock_db():
+                stock_map[itemrow["id"]] = itemrow["stock"]
+            items = rows
+            for it in items:
+                stock = stock_map.get(it["id"], 0)
+                self.tree.insert("", "end", iid=it["id"], values=(it["sku"], it["name"], it["category"] or "", it["unit"] or "", stock, it["reorder_level"]))
+        else:
+            for it in rows:
+                stock = it["stock"] if it["stock"] is not None else 0
+                # highlight low stock by setting tag
+                tag = ""
+                if it["reorder_level"] is not None:
+                    try:
+                        if stock <= it["reorder_level"]:
+                            tag = "low"
+                    except:
+                        tag = ""
+                self.tree.insert("", "end", iid=it["id"], values=(it["sku"], it["name"], it["category"] or "", it["unit"] or "", stock, it["reorder_level"]))
+            self.tree.tag_configure("low", background="#ffe6e6")
+
+    def on_item_select(self, event):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        item_id = int(sel[0])
+        r = compute_stock_db(item_id)
+        if r:
+            text = f"{r['sku']} — {r['name']}  |  Stock: {r['stock']} {r['unit'] or ''}"
+            if r["reorder_level"] is not None and r["stock"] <= r["reorder_level"]:
+                text += "  ⚠️ Low stock"
+            self.selected_item_var.set(text)
+            # fill movement form defaults
+            self.qty_var.set("")
+            self.ref_var.set("")
+            self.notes_txt.delete("1.0","end")
+            self.date_var.set(datetime.today().strftime("%Y-%m-%d"))
+            # show recent movements for item
+            self.refresh_movements(item_id)
+        else:
+            self.selected_item_var.set("Select an item")
+            self.mov_tree.delete(*self.mov_tree.get_children())
+
+    def open_add_item(self):
+        ItemDialog(self, mode="add", on_save=self.on_item_saved)
+
+    def open_edit_item(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Edit item", "Select an item first.")
+            return
+        item_id = int(sel[0])
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM items WHERE id=?", (item_id,))
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            ItemDialog(self, mode="edit", item=row, on_save=self.on_item_saved)
+        else:
+            messagebox.showerror("Error", "Item not found.")
+
+    def on_item_saved(self):
+        self.refresh_items()
+
+    def delete_item(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Delete item", "Select an item first.")
+            return
+        item_id = int(sel[0])
+        if messagebox.askyesno("Delete item", "Delete selected item and its movements?"):
+            delete_item_db(item_id)
+            self.refresh_items()
+            self.mov_tree.delete(*self.mov_tree.get_children())
+            self.selected_item_var.set("Select an item")
+
+    def save_movement(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Save movement", "Select an item first.")
+            return
+        item_id = int(sel[0])
+        try:
+            qty = int(self.qty_var.get())
+            if qty <= 0:
+                raise ValueError
+        except:
+            messagebox.showerror("Invalid qty", "Enter a positive integer quantity.")
+            return
+        mtype = self.mtype_var.get()
+        date_text = self.date_var.get().strip()
+        try:
+            # very light date validation
+            datetime.strptime(date_text, "%Y-%m-%d")
+        except:
+            messagebox.showerror("Invalid date", "Date must be YYYY-MM-DD.")
+            return
+        reference = self.ref_var.get().strip()
+        notes = self.notes_txt.get("1.0", "end").strip()
+        add_movement_db(item_id, mtype, qty, date_text, reference, notes)
+        messagebox.showinfo("Saved", "Movement recorded.")
+        self.refresh_items()
+        self.refresh_movements(item_id)
+        # clear qty
+        self.qty_var.set("")
+
+    def refresh_movements(self, item_id=None):
+        for r in self.mov_tree.get_children():
+            self.mov_tree.delete(r)
+        rows = get_movements_db(item_id=item_id, limit=200)
+        for mv in rows:
+            self.mov_tree.insert("", "end", values=(mv["date"], mv["type"], mv["qty"], mv["reference"] or "", (mv["notes"] or "")[:80]))
+
+    def open_movements_window(self):
+        MovementsWindow(self)
+
+    def export_snapshot(self):
+        rows = compute_stock_db()
+        if not rows:
+            messagebox.showinfo("Export", "No data to export.")
+            return
+        f = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files","*.csv")], title="Save inventory snapshot CSV")
+        if not f:
+            return
+        with open(f, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["SKU","Name","Category","Unit","Stock","ReorderLevel"])
+            for r in rows:
+                writer.writerow([r["sku"], r["name"], r["category"], r["unit"], r["stock"] or 0, r["reorder_level"]])
+        messagebox.showinfo("Exported", f"Saved snapshot to {f}")
+
+    def export_movements(self):
+        rows = get_movements_db(limit=10000)
+        if not rows:
+            messagebox.showinfo("Export", "No movements to export.")
+            return
+        f = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files","*.csv")], title="Save movements CSV")
+        if not f:
+            return
+        with open(f, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["Date","SKU","ItemName","Type","Qty","Reference","Notes","RecordedAt"])
+            for r in rows:
+                writer.writerow([r["date"], r["sku"], r["name"], r["type"], r["qty"], r["reference"] or "", r["notes"] or "", r["created_at"]])
+        messagebox.showinfo("Exported", f"Saved movements to {f}")
+
+
+class ItemDialog(tk.Toplevel):
+    def __init__(self, parent, mode="add", item=None, on_save=None):
+        super().__init__(parent)
+        self.parent = parent
+        self.mode = mode
+        self.item = item
+        self.on_save = on_save
+        self.title("Add item" if mode=="add" else "Edit item")
+        self.geometry("420x320")
+        self.create_widgets()
+        if item:
+            self.populate(item)
+
+    def create_widgets(self):
+        frm = ttk.Frame(self)
+        frm.pack(padx=10, pady=10, fill="both", expand=True)
+
+        ttk.Label(frm, text="SKU").grid(row=0,column=0, sticky="w", pady=4)
+        self.sku_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.sku_var).grid(row=0,column=1, sticky="ew", pady=4)
+
+        ttk.Label(frm, text="Name").grid(row=1,column=0, sticky="w", pady=4)
+        self.name_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.name_var).grid(row=1,column=1, sticky="ew", pady=4)
+
+        ttk.Label(frm, text="Category").grid(row=2,column=0, sticky="w", pady=4)
+        self.cat_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.cat_var).grid(row=2,column=1, sticky="ew", pady=4)
+
+        ttk.Label(frm, text="Unit (e.g., pcs)").grid(row=3,column=0, sticky="w", pady=4)
+        self.unit_var = tk.StringVar(value="pcs")
+        ttk.Entry(frm, textvariable=self.unit_var).grid(row=3,column=1, sticky="ew", pady=4)
+
+        ttk.Label(frm, text="Reorder level (integer)").grid(row=4,column=0, sticky="w", pady=4)
+        self.reorder_var = tk.StringVar(value="0")
+        ttk.Entry(frm, textvariable=self.reorder_var).grid(row=4,column=1, sticky="ew", pady=4)
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=5, column=0, columnspan=2, pady=12)
+        ttk.Button(btns, text="Save", command=self.save).pack(side="left")
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=8)
+
+        frm.columnconfigure(1, weight=1)
+
+    def populate(self, item):
+        self.sku_var.set(item["sku"] or "")
+        self.name_var.set(item["name"] or "")
+        self.cat_var.set(item["category"] or "")
+        self.unit_var.set(item["unit"] or "pcs")
+        self.reorder_var.set(str(item["reorder_level"] or 0))
+
+    def save(self):
+        sku = self.sku_var.get().strip()
+        name = self.name_var.get().strip()
+        category = self.cat_var.get().strip()
+        unit = self.unit_var.get().strip()
+        try:
+            reorder = int(self.reorder_var.get())
+            if reorder < 0:
+                reorder = 0
+        except:
+            reorder = 0
+        if not name:
+            messagebox.showerror("Validation", "Name is required.")
+            return
+        try:
+            if self.mode == "add":
+                add_item_db(sku, name, category, unit, reorder)
+            else:
+                update_item_db(self.item["id"], sku, name, category, unit, reorder)
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Error", "SKU must be unique. Choose another SKU.")
+            return
+        if self.on_save:
+            self.on_save()
+        self.destroy()
+
+
+class MovementsWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("All Movements")
+        self.geometry("800x500")
+        self.create_widgets()
+        self.refresh()
+
+    def create_widgets(self):
+        frm = ttk.Frame(self)
+        frm.pack(fill="both", expand=True, padx=8, pady=8)
+        self.tree = ttk.Treeview(frm, columns=("date","sku","name","type","qty","ref","notes"), show="headings")
+        headings = [("date",100), ("sku",80), ("name",220), ("type",60), ("qty",60), ("ref",120), ("notes",200)]
+        for col,w in headings:
+            self.tree.heading(col, text=col.title())
+            self.tree.column(col, width=w, anchor="w")
+        self.tree.pack(fill="both", expand=True)
+        btns = ttk.Frame(self)
+        btns.pack(fill="x", pady=6)
+        ttk.Button(btns, text="Refresh", command=self.refresh).pack(side="left")
+        ttk.Button(btns, text="Export to CSV", command=self.export_csv).pack(side="right")
+
+    def refresh(self):
+        for r in self.tree.get_children():
+            self.tree.delete(r)
+        rows = get_movements_db(limit=5000)
+        for mv in rows:
+            self.tree.insert("", "end", values=(mv["date"], mv["sku"], mv["name"], mv["type"], mv["qty"], mv["reference"] or "", (mv["notes"] or "")[:150]))
+
+    def export_csv(self):
+        rows = get_movements_db(limit=10000)
+        if not rows:
+            messagebox.showinfo("Export", "No movements to export.")
+            return
+        f = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files","*.csv")], title="Save movements CSV")
+        if not f:
+            return
+        with open(f, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["Date","SKU","ItemName","Type","Qty","Reference","Notes","RecordedAt"])
+            for r in rows:
+                writer.writerow([r["date"], r["sku"], r["name"], r["type"], r["qty"], r["reference"] or "", r["notes"] or "", r["created_at"]])
+        messagebox.showinfo("Exported", f"Saved movements to {f}")
+
+# ---------- Entry point ----------
+def main():
+    init_db()
+    # create example items if DB empty (only for first run)
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) as c FROM items")
+    if cur.fetchone()["c"] == 0:
+        sample = [
+            ("BK-001","Counting Book - Level 1","Books","pcs",5),
+            ("BK-002","Counting Book - Level 2","Books","pcs",5),
+            ("TS-001","UC Kindies T-Shirt - Small","Uniform","pcs",10),
+            ("BG-001","UC Kindies Bag","Accessories","pcs",5),
+            ("PN-001","Pencil HB","Stationery","pcs",50),
+        ]
+        for sku,name,cat,unit,reorder in sample:
+            try:
+                add_item_db(sku,name,cat,unit,reorder)
+            except:
+                pass
+    conn.close()
+
+    app = InventoryApp()
+    app.mainloop()
+
+if __name__ == "__main__":
+    main()
